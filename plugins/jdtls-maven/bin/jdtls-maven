@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""jdtls launcher for Claude Code.
+
+Sits between Claude Code and Eclipse JDT.LS and fixes three problems the
+plain `jdtls` command has in monorepos and parallel sessions:
+
+1. Hidden directories below the workspace root (`.claude/worktrees/`,
+   `.wt-*` clones, ...) plus JDTLS_MAVEN_EXCLUDE (colon-separated globs,
+   relative to the root) are excluded from the Maven import, so jdtls does
+   not import every pom.xml N times and attach the open file to a copy
+   whose Maven classpath never resolves.
+2. Each running session gets its own workspace (-data) slot, guarded by a
+   lock file; parallel sessions never share one Eclipse workspace.
+3. A corrupted workspace (jdtls exit code 13) is wiped, so the restart
+   Claude Code does on crash starts from a clean index.
+
+Only the first LSP message (initialize) is parsed and rewritten; everything
+after it is copied byte for byte. jdtls writes straight to our stdout.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+from glob import escape
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+# Hidden directories below the root: .claude/worktrees, ad-hoc .wt-* clones,
+# .git, .m2 ... Real Maven modules practically never live in one.
+DEFAULT_EXCLUDES = [".*"]
+JDTLS_DEFAULT_EXCLUSIONS = [
+    "**/node_modules/**",
+    "**/.metadata/**",
+    "**/archetype-resources/**",
+    "**/META-INF/maven/**",
+]
+WORKSPACE_CORRUPT_RC = 13  # Eclipse "An error has occurred" on startup
+
+
+def read_message(stream):
+    length = None
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        name, _, value = line.decode("ascii").partition(":")
+        if name.strip().lower() == "content-length":
+            length = int(value)
+    return stream.read(length)
+
+
+def encode_message(obj):
+    body = json.dumps(obj).encode()
+    return b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+
+def root_of(params):
+    uri = params.get("rootUri") or next(
+        (f["uri"] for f in params.get("workspaceFolders") or []), None)
+    if uri:
+        return Path(unquote(urlparse(uri).path))
+    return Path(params.get("rootPath") or os.getcwd())
+
+
+def exclusions_for(root):
+    extra = [p for p in os.environ.get("JDTLS_MAVEN_EXCLUDE", "").split(":") if p]
+    # Anchored below the root: a session started inside a worktree must not
+    # exclude itself just because its own path contains .claude/worktrees.
+    base = escape(str(root))
+    globs = []
+    for p in DEFAULT_EXCLUDES + extra:
+        globs += [f"{base}/{p}/**", f"{base}/**/{p}/**"]
+    return JDTLS_DEFAULT_EXCLUSIONS + globs
+
+
+def self_check():
+    import re
+
+    def java_glob(g):  # java.nio glob: ** crosses '/', * does not
+        return re.compile("".join(
+            ".*" if t == "**" else "[^/]*" if t == "*" else re.escape(t)
+            for t in re.split(r"(\*\*|\*)", g)) + r"\Z")
+
+    root = Path("/r/.claude/worktrees/x")
+    globs = [java_glob(g) for g in exclusions_for(root) if g.startswith("/")]
+    hit = lambda p: any(g.match(p) for g in globs)
+    assert hit("/r/.claude/worktrees/x/.wt-a/mod")          # hidden dir below root
+    assert hit("/r/.claude/worktrees/x/sub/.claude/worktrees/y/mod")
+    assert not hit("/r/.claude/worktrees/x/mod")            # root itself is hidden
+    assert not hit("/r/.claude/worktrees/x/a/b/mod")
+    print("ok")
+
+
+def inject_settings(msg, root):
+    params = msg.setdefault("params", {})
+    options = params.get("initializationOptions") or {}
+    params["initializationOptions"] = options
+    java_import = (options.setdefault("settings", {})
+                   .setdefault("java", {}).setdefault("import", {}))
+    java_import["exclusions"] = list(dict.fromkeys(
+        java_import.get("exclusions", []) + exclusions_for(root)))
+    return msg
+
+
+def lock_slot(root):
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    base = cache / "jdtls-maven" / hashlib.sha1(str(root).encode()).hexdigest()[:16]
+    base.mkdir(parents=True, exist_ok=True)
+    # ponytail: linear scan of slots, fine for tens of parallel sessions
+    for i in range(256):
+        lock = open(base / f"ws{i}.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return base / f"ws{i}", lock  # lock is held while this process lives
+        except BlockingIOError:
+            lock.close()
+    sys.exit("jdtls-maven: no free workspace slot")
+
+
+def main():
+    stdin = sys.stdin.buffer
+    first = read_message(stdin)
+    if first is None:
+        return 0
+    msg = json.loads(first)
+    if msg.get("method") == "initialize":
+        root = root_of(msg.get("params") or {})
+        msg = inject_settings(msg, root)
+    else:
+        root = Path.cwd()
+
+    workspace, _lock = lock_slot(root)
+    jdtls = os.environ.get("JDTLS_BIN") or shutil.which("jdtls")
+    if not jdtls:
+        sys.exit("jdtls-maven: jdtls not found on PATH (set JDTLS_BIN)")
+    child = subprocess.Popen([jdtls, "-data", str(workspace), *sys.argv[1:]],
+                             stdin=subprocess.PIPE)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: child.terminate())
+
+    def pump():
+        try:
+            child.stdin.write(encode_message(msg))
+            child.stdin.flush()
+            while chunk := stdin.read1(65536):
+                child.stdin.write(chunk)
+                child.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+        finally:
+            try:
+                child.stdin.close()
+            except BrokenPipeError:
+                pass
+
+    threading.Thread(target=pump, daemon=True).start()
+    rc = child.wait()
+    if rc == WORKSPACE_CORRUPT_RC:
+        print(f"jdtls-maven: jdtls exited {rc}, wiping workspace {workspace}",
+              file=sys.stderr)
+        shutil.rmtree(workspace, ignore_errors=True)
+    return rc
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-check"]:
+        sys.exit(self_check())
+    sys.exit(main())

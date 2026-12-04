@@ -1,0 +1,17 @@
+{
+  "name": "jdtls-maven",
+  "description": "Java language server (Eclipse JDT.LS) that works in Maven monorepos and parallel Claude Code sessions",
+  "version": "0.1.0",
+  "author": { "name": "EducationCraft" },
+  "license": "MIT",
+  "repository": "https://github.com/EducationCraft/claude-jdtls-maven",
+  "lspServers": {
+    "jdtls": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/jdtls-maven",
+      "extensionToLanguage": { ".java": "java" },
+      "startupTimeout": 180000,
+      "restartOnCrash": true,
+      "maxRestarts": 2
+    }
+  }
+}

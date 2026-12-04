@@ -1,0 +1,16 @@
+{
+  "name": "claude-jdtls-maven",
+  "description": "Eclipse JDT.LS for Claude Code that works in Maven monorepos and parallel sessions",
+  "owner": {
+    "name": "EducationCraft"
+  },
+  "plugins": [
+    {
+      "name": "jdtls-maven",
+      "source": "./plugins/jdtls-maven",
+      "description": "Java language server (Eclipse JDT.LS) that works in Maven monorepos and parallel Claude Code sessions",
+      "version": "0.1.0",
+      "category": "development"
+    }
+  ]
+}
